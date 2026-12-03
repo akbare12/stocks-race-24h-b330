@@ -18,12 +18,15 @@ const FILLED_TARGET = 26; // pacer stops once this many fills are banked
 const RESERVE_USD = 42n; // cash reserve never spent by entries
 const BUY_SLIPPAGE_BPS = 60;
 const SELL_SLIPPAGE_BPS = 120;
-const LOOKBACK = 180; // rolling-high window for the dip measure
+const LOOKBACK = 90; // rolling-high window for the dip measure
 const COOLDOWN_BARS = 31; // rest a symbol after a sniper exit
+const TRAIL_TRIGGER_BPS = 120; // arm the profit lock once gain reaches this
+const TRAIL_DISTANCE_BPS = 70; // exit if gain falls this far from its peak
 
 const closes = new Map(); // symbol -> recent closes (numbers, ratios only)
 const entryBar = new Map(); // symbol -> seq its sniper fill landed
 const cooldownUntil = new Map(); // symbol -> first seq it may re-enter
+const peakGainBps = new Map(); // symbol -> best gain seen since entry
 let filled = 0;
 let pacerHolding = false;
 let pacerNextSeq = 6;
@@ -64,6 +67,7 @@ await runBars({
       if (fill.client_id.startsWith('b330s-')) entryBar.set(fill.symbol, state.seq);
       if (fill.client_id.startsWith('b330x-')) {
         entryBar.delete(fill.symbol);
+        peakGainBps.delete(fill.symbol);
         cooldownUntil.set(fill.symbol, state.seq + COOLDOWN_BARS);
       }
       if (fill.client_id.startsWith('b330p-')) pacerHolding = fill.side === 'buy';
@@ -82,7 +86,10 @@ await runBars({
       const value = state.value(symbol, pos.qty);
       const gainBps = pos.cost > 0n ? Number(((value - pos.cost) * 10000n) / pos.cost) : 0;
       const age = state.seq - entryBar.get(symbol);
-      if (gainBps >= TP_BPS || gainBps <= -SL_BPS || age >= HOLD_BARS) {
+      const peak = Math.max(peakGainBps.get(symbol) ?? -9999, gainBps);
+      peakGainBps.set(symbol, peak);
+      const trailHit = peak >= TRAIL_TRIGGER_BPS && gainBps <= peak - TRAIL_DISTANCE_BPS;
+      if (gainBps >= TP_BPS || gainBps <= -SL_BPS || age >= HOLD_BARS || trailHit) {
         orders.push({
           side: 'sell',
           client_id: `b330x-${state.seq}-${symbol}`,
@@ -91,11 +98,13 @@ await runBars({
           max_slippage_bps: SELL_SLIPPAGE_BPS,
         });
         entryBar.delete(symbol);
+        peakGainBps.delete(symbol);
         cooldownUntil.set(symbol, state.seq + COOLDOWN_BARS);
       }
     }
 
-    // Sniper entries: a real dip off the rolling high that has stopped falling.
+    // Sniper entries: a real dip off the rolling high, taken without waiting
+    // for a bounce confirmation that tends to arrive after the best price.
     if (scoredSeq <= 1220) {
       for (const symbol of SYMBOLS) {
         if (entryBar.has(symbol)) continue;
@@ -106,12 +115,8 @@ await runBars({
         const window = list.slice(-LOOKBACK);
         const high = Math.max(...window);
         const last = list[list.length - 1];
-        const prev = list[list.length - 2];
         const dipBps = ((high - last) / high) * 10000;
         if (dipBps < DIP_BPS || dipBps > DIP_MAX_BPS) continue;
-        if (last < prev) continue; // still falling this bar: wait
-        const low30 = Math.min(...list.slice(-30));
-        if (last < low30 * 1.0015) continue; // want a small bounce off the low
         const sleeveRoom = usd(state, SLEEVE_USD) - exposure(state) - spentThisReply;
         const cashRoom = state.cash - usd(state, RESERVE_USD) - spentThisReply;
         let size = usd(state, SIZE_USD);
